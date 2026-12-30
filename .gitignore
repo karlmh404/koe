@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.pkg.tar.*
+/pkg/
+/src/
+*.sqlite3
+.env
+*.wav
