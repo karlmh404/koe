@@ -1,0 +1,6 @@
+[Unit]
+Description=Check Koe reminders
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/koe tick
