@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-VERSION = '0.1.0'
+VERSION = '0.1.1'
 CONFIG_DIR = Path(os.environ.get('XDG_CONFIG_HOME', Path.home()/'.config'))/'koe'
 DATA_DIR = Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'koe'
 STATE_DIR = Path(os.environ.get('XDG_STATE_HOME', Path.home()/'.local/state'))/'koe'

@@ -74,3 +74,13 @@ python3 koe.py --version
 ```
 
 Python 3 standard library only. SQLite stores entries in `$XDG_DATA_HOME/koe` (default `~/.local/share/koe`). Configuration and state follow XDG paths. Successful capture audio is removed; original text remains in the SQLite database. This MVP deliberately uses Python to make the workflow testable before committing to a Rust port. Desktop audio and Arch packaging should be verified on actual hardware.
+
+
+## On-demand Ollama integration
+
+Set intent_backend to "ollama" and local_intent_model to
+"qwen2.5:1.5b" in the configuration file.
+
+Koe starts a temporary local Ollama server when necessary
+and shuts it down after processing. Date calculations are
+performed deterministically rather than by the model.
