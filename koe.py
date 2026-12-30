@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-VERSION = '0.2.3'
+VERSION = '0.3.0'
 CONFIG_DIR = Path(os.environ.get('XDG_CONFIG_HOME', Path.home()/'.config'))/'koe'
 DATA_DIR = Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'koe'
 STATE_DIR = Path(os.environ.get('XDG_STATE_HOME', Path.home()/'.local/state'))/'koe'
@@ -81,7 +81,19 @@ def api_request(url, payload, c, content_type='application/json', authenticated=
     except urllib.error.HTTPError as e: raise RuntimeError(f'AI endpoint returned HTTP {e.code}') from e
     except urllib.error.URLError as e: raise RuntimeError(f'AI endpoint unreachable: {e.reason}') from e
 
+def parakeet_module():
+    import runpy
+    path = Path(__file__).with_name("koe_asr.py")
+
+    if not path.exists():
+        path = Path("/usr/lib/koe/koe_asr.py")
+
+    return runpy.run_path(str(path))
+
+
 def transcribe(path,c):
+    if c['speech_backend'] == 'parakeet':
+        return parakeet_module()['transcribe'](path)
     if c['speech_backend']=='cloud':
         import uuid
         boundary='koe'+uuid.uuid4().hex
@@ -778,7 +790,72 @@ def extract_raw(text,c,reference):
     answer=re.sub(r'^```(?:json)?\s*|\s*```$','',answer)
     return json.loads(answer)['items']
 
+def normalize_spoken_dates(text):
+    french = (
+        "un deux trois quatre cinq six sept huit neuf dix "
+        "onze douze treize quatorze quinze seize"
+    ).split()
+
+    english = (
+        "one two three four five six seven eight nine ten "
+        "eleven twelve thirteen fourteen fifteen sixteen "
+        "seventeen eighteen nineteen twenty"
+    ).split()
+
+    numbers = {word: i for i, word in enumerate(french, 1)}
+    numbers.update({word: i for i, word in enumerate(english, 1)})
+
+    numbers.update({
+        "premier": 1, "first": 1,
+        "dix-sept": 17, "dix-huit": 18, "dix-neuf": 19,
+        "vingt": 20, "vingt et un": 21,
+        "trente": 30, "trente et un": 31,
+        "thirty": 30, "thirty-one": 31
+    })
+
+    for i, word in enumerate(french[1:9], 22):
+        numbers["vingt-" + word] = i
+
+    for i, word in enumerate(english[:9], 21):
+        numbers["twenty-" + word] = i
+
+    for word, value in list(numbers.items()):
+        numbers[word.replace("-", " ")] = value
+
+    words = "|".join(
+        re.escape(word)
+        for word in sorted(numbers, key=len, reverse=True)
+    )
+
+    months = "|".join(
+        re.escape(month)
+        for month in sorted(MONTHS, key=len, reverse=True)
+    )
+
+    text = re.sub(
+        r"\b(" + words + r")\s+(" + months + r")\b",
+        lambda m: str(numbers[m[1].casefold()]) + " " + m[2],
+        text,
+        flags=re.I
+    )
+
+    text = re.sub(
+        r"\b(à|at|vers)\s+(\d{1,2})\s+heures?"
+        r"(?:\s+(\d{1,2}))?\b",
+        lambda m: (
+            f"{m[1]} {m[2]}h{int(m[3] or 0):02}"
+            if int(m[2]) < 24 and int(m[3] or 0) < 60
+            else m[0]
+        ),
+        text,
+        flags=re.I
+    )
+
+    return text
+
+
 def extract(text,c,reference):
+    text = normalize_spoken_dates(text)
     text = re.sub(
         r"\b(\d{1,2})\.(\d{2})\s*(am|pm)\b",
         r"\1:\2 \3", text, flags=re.I
@@ -789,7 +866,60 @@ def extract(text,c,reference):
         r"\1 \2:\3", text, flags=re.I
     )
 
-    items = extract_raw(text,c,reference)
+
+    independent = (
+        r"(?:[.!?;]\s+|,\s+|\s+(?:and also|et aussi)\s+)"
+        r"(?=(?:(?:and|et)\s+(?:(?:also|aussi)\s+)?)?"
+        r"(?:remind me to|rappelle-moi de|rappelle moi de|"
+        r"i need to|i have|je dois|j.ai)\b)"
+    )
+
+    parts = re.split(independent, text, flags=re.I)
+    items = []
+
+    for index, part in enumerate(parts):
+        part = part.strip()
+
+        if index:
+            part = re.sub(
+                r"^(?:and|et)\s+(?:(?:also|aussi)\s+)?",
+                "", part, flags=re.I
+            )
+
+        if not part:
+            continue
+
+        extracted = extract_raw(part,c,reference)
+
+        for item in extracted:
+            if (
+                item.get("kind") == "deadline"
+                and item.get("due")
+                and not item.get("reminder")
+                and not re.search(
+                    r"\b(remind|reminder|rappelle|rappel)\b",
+                    part,
+                    flags=re.I
+                )
+            ):
+                deadline = dt.datetime.fromisoformat(item["due"])
+
+                if deadline > reference:
+                    reminder = deadline - dt.timedelta(
+                        days=c["deadline_reminder_days"]
+                    )
+
+                    item["reminder"] = max(
+                        reminder, reference
+                    ).isoformat()
+
+                    item["uncertainty"] = (
+                        item.get("uncertainty", "")
+                        .replace("Reminder not verified.", "")
+                        .strip()
+                    )
+
+        items.extend(extracted)
 
     for item in items:
         if item["kind"] != "deadline":
@@ -876,6 +1006,8 @@ def capture(c,cancel=False):
         if not shutil.which('pw-record'): raise RuntimeError('Install pipewire for pw-record.')
         with (STATE_DIR/'recording.log').open('w') as log:
             proc=subprocess.Popen(['pw-record','--rate','16000','--channels','1','--format','s16',str(path)],stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
+        if c['speech_backend'] == 'parakeet':
+            parakeet_module()['warm']()
         time.sleep(.2)
         if proc.poll() is not None: raise RuntimeError('Recording failed; check ~/.local/state/koe/recording.log')
         session.write_text(json.dumps({'pid':proc.pid,'path':str(path)})); notify('Koe · Recording','Press the shortcut again to save, or cancel to discard.')

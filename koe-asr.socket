@@ -1,0 +1,10 @@
+[Unit]
+Description=Koe local speech recognition socket
+
+[Socket]
+ListenStream=%t/koe-asr.sock
+SocketMode=0600
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,8 @@
+[Unit]
+Description=Koe native Parakeet recognition worker
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python /usr/lib/koe/koe_asr.py serve
+TimeoutStopSec=5
+NoNewPrivileges=true
