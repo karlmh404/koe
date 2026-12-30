@@ -84,3 +84,13 @@ Set intent_backend to "ollama" and local_intent_model to
 Koe starts a temporary local Ollama server when necessary
 and shuts it down after processing. Date calculations are
 performed deterministically rather than by the model.
+
+
+## Native calendar
+
+Run `koe show` to open the GTK4 organizer.
+
+Browse the calendar, pending tasks, notes and completed
+items. Select a day to see its tasks and reminders.
+
+GTK4 and Python GObject bindings are optional.

@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-VERSION = '0.1.1'
+VERSION = '0.2.0'
 CONFIG_DIR = Path(os.environ.get('XDG_CONFIG_HOME', Path.home()/'.config'))/'koe'
 DATA_DIR = Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'koe'
 STATE_DIR = Path(os.environ.get('XDG_STATE_HOME', Path.home()/'.local/state'))/'koe'
@@ -488,7 +488,7 @@ def list_items(c,show_all=False):
         rows=db.execute('SELECT * FROM items '+('' if show_all else 'WHERE status="open" ')+'ORDER BY due IS NULL,due,id').fetchall()
     return rows
 
-def display(c):
+def display_fallback(c):
     rows=list_items(c)
     if not rows: notify('Koe','No open tasks or notes'); return
     entries=[f"#{r['id']}  {r['title']}  ·  {local_date(r['due'],c)}".replace('\n',' ') for r in rows]
@@ -500,6 +500,38 @@ def display(c):
         selected=p.stdout.strip(); i=int(selected.split()[0][1:])
         q=subprocess.run(cmd[:-1]+['Confirm'],input='Keep open\nMark complete\n',text=True,capture_output=True)
         if q.returncode==0 and q.stdout.strip()=='Mark complete': complete(i)
+
+def display_fallback(c):
+    try:
+        import gi
+        import runpy
+        path = Path(__file__).with_name("koe_ui.py")
+
+        if not path.exists():
+            path = Path("/usr/lib/koe/koe_ui.py")
+
+        ui = runpy.run_path(str(path))
+    except (ImportError, ValueError, FileNotFoundError):
+        return display_fallback(c)
+
+    ui["run"](c, sys.modules[__name__])
+
+
+def display(c):
+    try:
+        import gi
+        import runpy
+        path = Path(__file__).with_name("koe_ui.py")
+
+        if not path.exists():
+            path = Path("/usr/lib/koe/koe_ui.py")
+
+        ui = runpy.run_path(str(path))
+    except (ImportError, ValueError, FileNotFoundError):
+        return display_fallback(c)
+
+    ui["run"](c, sys.modules[__name__])
+
 
 def complete(i):
     with connect() as db:
