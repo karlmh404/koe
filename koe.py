@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-VERSION = '0.2.0'
+VERSION = '0.2.3'
 CONFIG_DIR = Path(os.environ.get('XDG_CONFIG_HOME', Path.home()/'.config'))/'koe'
 DATA_DIR = Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'koe'
 STATE_DIR = Path(os.environ.get('XDG_STATE_HOME', Path.home()/'.local/state'))/'koe'
@@ -93,7 +93,27 @@ def transcribe(path,c):
     if not model.is_file(): raise RuntimeError(f'Whisper model missing: {model}. Run koe doctor and follow README.')
     if not shutil.which(c['whisper_command']): raise RuntimeError('Whisper executable missing; configure whisper_command.')
     output=path.with_suffix('')
-    subprocess.run([c['whisper_command'],'-m',str(model),'-f',str(path),'-l',c['language'],'-otxt','-of',str(output),'-nt'],check=True,timeout=180,stdout=subprocess.DEVNULL)
+    import wave
+    import math
+
+    ctx = 1500
+    try:
+        with wave.open(str(path)) as w:
+            duration = w.getnframes() / w.getframerate()
+        ctx = min(1500, math.ceil(duration * 50) + 128)
+    except (OSError, wave.Error):
+        pass
+
+    subprocess.run([
+        c['whisper_command'],
+        '-m', str(model),
+        '-f', str(path),
+        '-l', c['language'],
+        '-ac', str(ctx),
+        '-bs', '1',
+        '-bo', '1',
+        '-otxt', '-of', str(output), '-nt'
+    ], check=True, timeout=180, stdout=subprocess.DEVNULL)
     return output.with_suffix('.txt').read_text().strip()
 
 MONTHS={x:i for i,names in enumerate(['january janvier jan','february février fevrier feb','march mars mar','april avril apr','may mai','june juin jun','july juillet jul','august août aout aug','september septembre sep','october octobre oct','november novembre nov','december décembre decembre dec'],1) for x in names.split()}
@@ -101,6 +121,15 @@ WEEKDAYS={x:i for i,names in enumerate(['monday lundi','tuesday mardi','wednesda
 
 def parse_date(text,c,reference):
     s=text.casefold(); day=None
+    s=re.sub(
+        r"\b(\d{1,2})[.:](\d{2})\s+(?:in the morning|du matin)\b",
+        r"\1:\2 am", s
+    )
+    s=re.sub(
+        r"\b(\d{1,2})[.:](\d{2})\s+(?:in the afternoon|in the evening|du soir)\b",
+        r"\1:\2 pm", s
+    )
+    s=re.sub(r"\b(\d{1,2})\.(\d{2})\b",r"\1:\2",s)
     # Explicit date wins over relative words. A date without a year rolls forward.
     m=re.search(r'\b(\d{1,2})\s+('+'|'.join(MONTHS)+r')\b(?:\s+(\d{4}))?',s)
     if m:
@@ -401,9 +430,344 @@ def extract_ollama(text, c, reference):
     return resolve_structured(items, text, c, reference)
 
 
-def extract(text,c,reference):
+
+
+
+def spoken_deadline(text, c, reference):
+    if not re.search(
+        r"\b(?:deadline|date limite|rendu|à rendre)\b",
+        text, re.I
+    ):
+        return None
+
+    if re.search(r"\b(?:another|also|et aussi|second)\b", text, re.I):
+        return None
+
+    clean = re.sub(r"\.{2,}", " ", text)
+    clean = re.sub(r"\s+", " ", clean)
+
+    dates = re.findall(
+        r"\b(?:\d{1,2}\s+(?:" + "|".join(MONTHS) +
+        r")\b(?:\s+\d{4})?|tomorrow|demain|today|aujourd.hui|"
+        + "|".join(WEEKDAYS) + r")\b",
+        clean, re.I
+    )
+
+    if len(set(d.casefold() for d in dates)) != 1:
+        return None
+
+    names = []
+
+    for sentence in re.split(r"[.!?]\s+", clean):
+        original = sentence.strip()
+
+        marker = r"^(?:(?:and|et)\s+)?(?:it['’]s|it is|c['’]est)\s+"
+
+        if not re.match(marker, original, re.I):
+            continue
+
+        candidate = original
+        while re.match(marker, candidate, re.I):
+            candidate = re.sub(marker, "", candidate, count=1, flags=re.I)
+
+        candidate = candidate.strip(" ,.?!")
+
+        if not candidate or len(candidate.split()) > 10:
+            continue
+
+        if re.search(
+            r"\b(?:deadline|tomorrow|demain|today|"
+            r"morning|minuit|midnight|at|rendu)\b",
+            candidate, re.I
+        ):
+            continue
+
+        names.append(candidate)
+
+    if len(names) != 1:
+        return None
+
+    due, ambiguous = parse_date(clean, c, reference)
+
+    if not due:
+        return None
+
+    offset = reminder_offset(clean)
+
+    if offset is None:
+        if re.search(r"\b(?:remind me|rappelle.moi)\b", clean, re.I):
+            return None
+        offset = dt.timedelta(days=c["deadline_reminder_days"])
+
+    alert = max(reference, due - offset) if due > reference else None
+
+    warning = ""
+    if ambiguous:
+        warning = "Ambiguous midnight; verify deadline."
+    elif re.search(r"\b12[.:]\d{2}\s+in the morning\b", clean, re.I):
+        warning = "Interpreted 12 in the morning as AM."
+
+    return [{
+        "title": names[0],
+        "kind": "deadline",
+        "due": due.isoformat(),
+        "reminder": alert.isoformat() if alert else None,
+        "uncertainty": warning
+    }]
+
+
+def fast_extract(text, c, reference):
+    text = re.sub(
+        r"^(?:okay|ok|hello|salut|bonjour)[,\s]+",
+        "", text.strip(), flags=re.I
+    ).strip(" .!")
+
+    months = "|".join(MONTHS)
+    weekdays = "|".join(WEEKDAYS)
+
+    date_pattern = (
+        r"\d{1,2}\s+(?:" + months + r")\b(?:\s+\d{4})?|"
+        r"\d{4}-\d{2}-\d{2}|"
+        r"(?:in|dans)\s+\d+\s+(?:days?|jours?)|"
+        r"tomorrow|demain|today|aujourd.hui|tonight|ce soir|"
+        r"(?:next |prochain )?(?:" + weekdays + r")"
+    )
+
+    clock_pattern = (
+        r"midnight|minuit|noon|midi|"
+        r"\d{1,2}(?::|h)\d{0,2}(?:\s*(?:am|pm))?|"
+        r"\d{1,2}\s*(?:am|pm)|"
+        r"morning|matin|afternoon|après-midi|evening|soir"
+    )
+
+    prefix = (
+        r"remind me to|rappelle[- ]moi de|"
+        r"i need to|i have to|i must|"
+        r"je dois|il faut que je|j['’]ai|i have"
+    )
+
+    split_pattern = (
+        r"\s*[,;]?\s+(?:and|et|also|puis|ensuite)\s+"
+        r"(?=(?:(?:on|le)\s+)?(?:" +
+        date_pattern + r"|" + prefix + r")\b)"
+    )
+
+    clauses = re.split(split_pattern, text, flags=re.I)
+    results = []
+
+    for clause in clauses:
+        clause = clause.strip(" ,.!")
+
+        note = re.fullmatch(
+            r"(?:remember that|note that|take note that|"
+            r"note que|souviens-toi que)\s+(.+)",
+            clause, re.I
+        )
+
+        if note:
+            title = note[1]
+            results.append({
+                "title": title[0].upper() + title[1:],
+                "kind": "note",
+                "due": None,
+                "reminder": None,
+                "uncertainty": ""
+            })
+            continue
+
+        offset = None
+
+        reminder = re.search(
+            r"[, ]+\s*(?:remind me|rappelle[- ]moi)\s+(.+)$",
+            clause, re.I
+        )
+
+        if reminder:
+            phrase = canonical(reminder[1])
+
+            if not re.fullmatch(
+                r"\d+\s+(?:days?|jours?|weeks?|semaines?|"
+                r"hours?|heures?)\s+(?:before|avant|earlier)",
+                phrase
+            ):
+                return None
+
+            offset = reminder_offset(reminder[1])
+            clause = clause[:reminder.start()].strip()
+
+        date_re = (
+            r"\b(?:(?P<prep>on|by|le|avant|pour)\s+)?"
+            r"(?P<date>" + date_pattern + r")\b"
+            r"(?:\s+(?:at\s+|à\s+)?"
+            r"(?P<clock>" + clock_pattern + r")\b)?"
+        )
+
+        matches = list(re.finditer(date_re, clause, re.I))
+
+        if len(matches) > 1:
+            return None
+
+        due = None
+        warning = ""
+        when = matches[0] if matches else None
+        title = clause
+
+        if when:
+            title = (
+                clause[:when.start()] + " " +
+                clause[when.end():]
+            ).strip()
+
+            clock = when["clock"]
+
+            if not clock:
+                separate = re.search(
+                    r"\b(?:at|à)\s+(" + clock_pattern + r")\b",
+                    title, re.I
+                )
+                if not separate:
+                    separate = re.search(
+                        r"\b(?:for|pour)\s+(" +
+                        clock_pattern + r")\b",
+                        title, re.I
+                    )
+
+                if not separate:
+                    separate = re.search(
+                        r"\b(\d{1,2}:\d{2}\s*(?:am|pm))\b",
+                        title, re.I
+                    )
+
+                if separate:
+                    clock = separate[1]
+                    title = (
+                        title[:separate.start()] + " " +
+                        title[separate.end():]
+                    ).strip()
+
+            period_times = {
+                "morning": "09:00", "matin": "09:00",
+                "afternoon": "14:00", "après-midi": "14:00",
+                "evening": "19:00", "soir": "19:00"
+            }
+
+            phrase = when["date"]
+
+            if clock:
+                normalized = period_times.get(
+                    clock.casefold(), clock
+                )
+                phrase += " " + normalized
+
+                if normalized != clock:
+                    warning = "Approximate time assumed."
+            else:
+                warning = "Time not specified; default assumed."
+
+            due, ambiguous = parse_date(phrase, c, reference)
+
+            if not due:
+                return None
+
+            if ambiguous:
+                warning = "Ambiguous midnight; verify deadline."
+
+        title = re.sub(r"\s+", " ", title).strip(" ,")
+        title = re.sub(
+            r",?\s*(?:so yeah|that's it|voilà)\s*$",
+            "", title, flags=re.I
+        ).strip(" ,")
+
+        title = re.sub(
+            r"\s+at the deadline\s*$",
+            "", title, flags=re.I
+        ).strip(" ,")
+
+        action = re.match(
+            r"^(?:" + prefix + r")\s+",
+            title, re.I
+        )
+
+        if action:
+            title = title[action.end():].strip()
+        else:
+            return None
+
+        if re.search(
+            r"\b(?:and|et|also|puis|ensuite)\b",
+            title, re.I
+        ):
+            return None
+
+        deadline = bool(re.search(
+            r"\b(?:rendre|remettre|submit|deadline|due)\b",
+            clause, re.I
+        )) or bool(
+            when and (when["prep"] or "").lower()
+            in ("by", "avant")
+        )
+
+        event = bool(re.search(
+            r"\b(?:exam|examen|meeting|appointment|"
+            r"réunion|rendez-vous|interview|entretien)\b",
+            title, re.I
+        ))
+
+        kind = (
+            "deadline" if deadline
+            else "event" if event
+            else "task"
+        )
+
+        title = re.sub(
+            r"^(?:un|une|a|an|the|le|la)\s+",
+            "", title, flags=re.I
+        )
+
+        title = re.sub(
+            r"\s+(?:à rendre|à remettre|due|to submit)$",
+            "", title, flags=re.I
+        ).strip()
+
+        if not title:
+            return None
+
+        if not due and re.match(
+            r"^(?:j['’]ai|i have)\s*$",
+            action.group().strip(), re.I
+        ):
+            return None
+
+        alert = due
+
+        if due:
+            if offset is not None:
+                alert = due - offset
+            elif kind == "deadline":
+                alert = due - dt.timedelta(
+                    days=c["deadline_reminder_days"]
+                )
+        elif offset is not None:
+            return None
+
+        results.append({
+            "title": title[0].upper() + title[1:],
+            "kind": kind,
+            "due": due.isoformat() if due else None,
+            "reminder": alert.isoformat() if alert else None,
+            "uncertainty": warning
+        })
+
+    return results or None
+
+
+def extract_raw(text,c,reference):
     backend=c['intent_backend']
-    if backend=='ollama': return extract_ollama(text,c,reference)
+    if backend=='ollama':
+        result = fast_extract(text,c,reference) or spoken_deadline(text,c,reference)
+        if result is not None:
+            return result
+        return extract_ollama(text,c,reference)
     if backend=='local': return fallback(text,c,reference)
     if backend not in ('cloud','local-llm'): raise RuntimeError('Unknown intent backend')
     cloud=backend=='cloud'; model=c['intent_model'] if cloud else c['local_intent_model']
@@ -413,6 +777,39 @@ def extract(text,c,reference):
     answer=api_request((c['api_base'] if cloud else c['local_intent_url']).rstrip('/')+'/chat/completions',payload,c,authenticated=cloud)['choices'][0]['message']['content'].strip()
     answer=re.sub(r'^```(?:json)?\s*|\s*```$','',answer)
     return json.loads(answer)['items']
+
+def extract(text,c,reference):
+    text = re.sub(
+        r"\b(\d{1,2})\.(\d{2})\s*(am|pm)\b",
+        r"\1:\2 \3", text, flags=re.I
+    )
+
+    text = re.sub(
+        r"\b(at|à)\s+(\d{1,2})\.(\d{2})\b",
+        r"\1 \2:\3", text, flags=re.I
+    )
+
+    items = extract_raw(text,c,reference)
+
+    for item in items:
+        if item["kind"] != "deadline":
+            continue
+
+        due = item.get("due")
+        reminder = item.get("reminder")
+
+        if due and reminder:
+            deadline = dt.datetime.fromisoformat(due)
+            alert = dt.datetime.fromisoformat(reminder)
+
+            if alert < reference:
+                if deadline > reference:
+                    item["reminder"] = reference.isoformat()
+                else:
+                    item["reminder"] = None
+
+    return items
+
 
 def save(text,c):
     reference=now(c); items=extract(text,c,reference); records=[]

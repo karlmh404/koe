@@ -128,7 +128,7 @@ def run(c, core):
                 if row["status"] != "open":
                     continue
 
-                for field in ("due", "reminder"):
+                for field in (("due",) if row["due"] else ("reminder",)):
                     date = local_day(row[field])
                     if date and (
                         date.year, date.month
@@ -152,9 +152,8 @@ def run(c, core):
                     elif row["kind"] == "note":
                         continue
 
-                    if mode == 1 and day not in (
-                        local_day(row["due"]),
-                        local_day(row["reminder"])
+                    if mode == 1 and day != local_day(
+                        row["due"] or row["reminder"]
                     ):
                         continue
 
