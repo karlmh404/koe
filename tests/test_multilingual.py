@@ -51,3 +51,19 @@ class MultilingualTest(unittest.TestCase):
         self.assertEqual(
             items[1]["due"], "2026-12-31T09:00:00+01:00"
         )
+
+    @patch("koe.extract_ollama", side_effect=AssertionError(
+        "Unexpected slow fallback"
+    ))
+    def test_imperfect_transcript(self, _):
+        items = koe.extract(
+            "Ok, j'ai mon rapport AM25 à Londres le 15 janvier "
+            "à 23h30. And also remind me to email my professor "
+            "tomorrow morning.",
+            self.c, self.reference
+        )
+
+        self.assertEqual(len(items), 2)
+        self.assertTrue(items[0]["uncertainty"])
+        self.assertIsNone(items[0]["reminder"])
+        self.assertIsNotNone(items[1]["reminder"])

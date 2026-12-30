@@ -1,5 +1,5 @@
 pkgname=koe
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc='Shortcut-first voice organizer for Linux'
 arch=('any')
@@ -22,7 +22,7 @@ package() {
 }
 
 sha256sums=(
-  '80273d6f8acec4f06259335f57c72bcaee180363feef536b6b2557054c036154'
+  '5f031df465cb282c3704306d0a6dcc8c46487c563e95f885ac6036dd5fbc00c1'
   '7dce16fc15cd65c82c7f2ae1f24564961ca27fb2b3ba4234e47044c0ac80ba79'
   '53318f478ff4beae0e1230efd03159e5a31a11e28a797f2a07248c35762ef7af'
   'b4017edbc2ca18ba812344460f480bf6b05e8da7bdd9634ee85ed5d452833799'

@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-VERSION = '0.3.0'
+VERSION = '0.3.1'
 CONFIG_DIR = Path(os.environ.get('XDG_CONFIG_HOME', Path.home()/'.config'))/'koe'
 DATA_DIR = Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'koe'
 STATE_DIR = Path(os.environ.get('XDG_STATE_HOME', Path.home()/'.local/state'))/'koe'
@@ -773,12 +773,77 @@ def fast_extract(text, c, reference):
     return results or None
 
 
+
+def review_entry(text, c, reference):
+    try:
+        due, _ = parse_date(text, c, reference)
+    except ValueError:
+        due = None
+
+    title = re.sub(
+        r"^(?:(?:ok(?:ay)?|alors|bon|so)[,\s]+)*",
+        "", text, flags=re.I
+    ).strip()
+
+    return {
+        "title": title,
+        "kind": "task" if due else "note",
+        "due": due.isoformat() if due else None,
+        "reminder": None,
+        "uncertainty": (
+            "Unverified task. Review the transcript and mentioned date. "
+            "No reminder scheduled."
+        )
+    }
+
+
+def review_dated_statement(text, c, reference):
+    if not re.match(
+        r"^(?:(?:ok(?:ay)?|alors|bon|so)[,\s]+)*"
+        r"(?:j['’]ai|i have)\b",
+        text.strip(),
+        flags=re.I
+    ):
+        return None
+
+    if re.search(
+        r"\b(remind|reminder|rappelle|rappel)\b",
+        text, flags=re.I
+    ):
+        return None
+
+    item = review_entry(text, c, reference)
+    return [item] if item["due"] else None
+
+
 def extract_raw(text,c,reference):
     backend=c['intent_backend']
     if backend=='ollama':
         result = fast_extract(text,c,reference) or spoken_deadline(text,c,reference)
         if result is not None:
+            if (
+                len(result) == 1
+                and result[0].get("kind") == "task"
+                and result[0].get("due")
+                and not re.search(
+                    r"\b(i have to|i need to|je dois|deadline|due|submit|"
+                    r"à rendre|à faire|à envoyer|à finir|à préparer|"
+                    r"à terminer)\b",
+                    text, flags=re.I
+                )
+            ):
+                review = review_dated_statement(text,c,reference)
+
+                if review is not None:
+                    result[0]["reminder"] = None
+                    result[0]["uncertainty"] = review[0]["uncertainty"]
+
             return result
+        review = review_dated_statement(text,c,reference)
+
+        if review is not None:
+            return review
+
         return extract_ollama(text,c,reference)
     if backend=='local': return fallback(text,c,reference)
     if backend not in ('cloud','local-llm'): raise RuntimeError('Unknown intent backend')
@@ -856,6 +921,13 @@ def normalize_spoken_dates(text):
 
 def extract(text,c,reference):
     text = normalize_spoken_dates(text)
+
+    text = re.sub(
+        r"^\s*(?:(?:ok(?:ay)?|alors|bon|so|well)"
+        r"\s*[,!.:]\s*)+",
+        "", text, flags=re.I
+    )
+
     text = re.sub(
         r"\b(\d{1,2})\.(\d{2})\s*(am|pm)\b",
         r"\1:\2 \3", text, flags=re.I
@@ -889,7 +961,12 @@ def extract(text,c,reference):
         if not part:
             continue
 
-        extracted = extract_raw(part,c,reference)
+        try:
+            extracted = extract_raw(part,c,reference)
+        except RuntimeError as error:
+            if "Could not verify task against transcript" not in str(error):
+                raise
+            extracted = [review_entry(part,c,reference)]
 
         for item in extracted:
             if (
