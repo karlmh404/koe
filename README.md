@@ -94,3 +94,63 @@ Browse the calendar, pending tasks, notes and completed
 items. Select a day to see its tasks and reminders.
 
 GTK4 and Python GObject bindings are optional.
+
+## Parakeet speech recognition
+
+Koe supports an optional offline multilingual Parakeet backend.
+It uses a socket-activated native worker that unloads after five
+idle minutes.
+
+### Install the recognition backend
+
+Install the Ko​​e Arch package first, then:
+
+```bash
+sudo pacman -S --needed gcc curl
+koe init
+
+base="${XDG_DATA_HOME:-$HOME/.local/share}/koe/parakeet"
+mkdir -p "$base"
+cd "$base"
+
+engine=sherpa-onnx-v2.0.4-linux-x64-shared-no-tts
+model=sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8
+
+curl -fLO "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/$engine.tar.bz2"
+curl -fLO "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$model.tar.bz2"
+
+tar -xjf "$engine.tar.bz2"
+tar -xjf "$model.tar.bz2"
+
+g++ -O3 -march=native -std=c++17 \
+  -I"$base/$engine/include" \
+  /usr/share/koe/koe_asr.cpp \
+  -L"$base/$engine/lib" \
+  -Wl,-rpath,"$base/$engine/lib" \
+  -lsherpa-onnx-c-api \
+  -o "$base/koe-asr"
+
+systemctl --user daemon-reload
+systemctl --user enable --now koe-asr.socket
+```
+
+Set `speech_backend` to `parakeet` in
+`~/.config/koe/config.json`.
+
+Recognition is offline. The model requires approximately
+500 MB of downloads and around 1 GB of RAM during inference.
+
+## Task management
+
+- Use the calendar to browse scheduled items.
+- Select the pencil icon to edit an item.
+- Use Needs review to find uncertain transcriptions.
+- Original transcripts remain available when correcting entries.
+- Completed items can be reopened.
+
+Spoken times without AM or PM are interpreted tentatively
+and flagged for review.
+
+Recognition latency depends on recording length and hardware.
+Parakeet currently uses non-streaming recognition.
+
