@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-VERSION = '0.3.1'
+VERSION = '0.4.0'
 CONFIG_DIR = Path(os.environ.get('XDG_CONFIG_HOME', Path.home()/'.config'))/'koe'
 DATA_DIR = Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'koe'
 STATE_DIR = Path(os.environ.get('XDG_STATE_HOME', Path.home()/'.local/state'))/'koe'
@@ -46,9 +46,17 @@ def notify(title, body='', urgency='normal'):
         return result.returncode==0
     return False
 
+class ClosingConnection(sqlite3.Connection):
+    def __exit__(self, *args):
+        try:
+            return super().__exit__(*args)
+        finally:
+            self.close()
+
+
 def connect():
     DATA_DIR.mkdir(parents=True,exist_ok=True,mode=0o700)
-    conn=sqlite3.connect(DATA_DIR/'koe.sqlite3',timeout=10)
+    conn=sqlite3.connect(DATA_DIR/'koe.sqlite3',timeout=10,factory=ClosingConnection)
     conn.row_factory=sqlite3.Row
     conn.execute('CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL, due TEXT, reminder TEXT, status TEXT NOT NULL DEFAULT "open", notified INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL, original TEXT NOT NULL, uncertainty TEXT NOT NULL DEFAULT "")')
     return conn
@@ -919,6 +927,115 @@ def normalize_spoken_dates(text):
     return text
 
 
+
+def normalize_spoken_times(text):
+    units = (
+        "zero one two three four five six seven eight nine "
+        "ten eleven twelve thirteen fourteen fifteen "
+        "sixteen seventeen eighteen nineteen"
+    ).split()
+
+    numbers = {word: i for i, word in enumerate(units)}
+
+    for tens, word in [
+        (20, "twenty"), (30, "thirty"),
+        (40, "forty"), (50, "fifty")
+    ]:
+        numbers[word] = tens
+
+        for i in range(1, 10):
+            numbers[f"{word}-{units[i]}"] = tens + i
+            numbers[f"{word} {units[i]}"] = tens + i
+
+    french = (
+        "zéro un deux trois quatre cinq six sept huit neuf "
+        "dix onze douze treize quatorze quinze seize "
+        "dix-sept dix-huit dix-neuf"
+    ).split()
+
+    for i, word in enumerate(french):
+        numbers[word] = i
+
+    for tens, word in [
+        (20, "vingt"), (30, "trente"),
+        (40, "quarante"), (50, "cinquante")
+    ]:
+        numbers[word] = tens
+        numbers[word + " et un"] = tens + 1
+
+        for i in range(2, 10):
+            numbers[word + "-" + french[i]] = tens + i
+            numbers[word + " " + french[i]] = tens + i
+
+    words = "|".join(
+        re.escape(word)
+        for word in sorted(numbers, key=len, reverse=True)
+    )
+
+    number = r"(?:\d{1,2}|" + words + ")"
+
+    def value(word):
+        return int(word) if word.isdigit() else numbers[word.casefold()]
+
+    warnings = []
+
+    def english(m):
+        hour = value(m["hour"])
+        minute = value(m["minute"]) if m["minute"] else 0
+        period = m["period"]
+
+        if hour > 23 or minute > 59:
+            return m[0]
+
+        if period:
+            if hour > 12:
+                return m[0]
+
+            period = period.casefold().replace(".", "")
+
+            if period in ("pm", "in the afternoon", "in the evening"):
+                hour = hour % 12 + 12
+            else:
+                hour %= 12
+
+        elif 1 <= hour <= 12:
+            warnings.append(
+                f"AM/PM not specified; assumed {hour:02}:{minute:02}."
+            )
+
+        return f"at {hour:02}:{minute:02}"
+
+    text = re.sub(
+        r"\bat\s+(?P<hour>" + number + r")"
+        r"(?:\s+(?P<minute>" + number + r"))?"
+        r"(?:\s*(?P<period>am|pm|a\.m\.|p\.m\.|"
+        r"in the morning|in the afternoon|in the evening))?"
+        r"(?![\w:]|\.\d)",
+        english,
+        text,
+        flags=re.I
+    )
+
+    def french_time(m):
+        hour = value(m["hour"])
+        minute = value(m["minute"]) if m["minute"] else 0
+
+        if hour > 23 or minute > 59:
+            return m[0]
+
+        return f"{m[1]} {hour:02}h{minute:02}"
+
+    text = re.sub(
+        r"\b(à|vers)\s+(?P<hour>" + number + r")"
+        r"\s+heures?(?:\s+(?P<minute>" + number + r"))?\b",
+        french_time,
+        text,
+        flags=re.I
+    )
+
+    return text, " ".join(dict.fromkeys(warnings))
+
+
 def extract(text,c,reference):
     text = normalize_spoken_dates(text)
 
@@ -961,6 +1078,8 @@ def extract(text,c,reference):
         if not part:
             continue
 
+        part, time_warning = normalize_spoken_times(part)
+
         try:
             extracted = extract_raw(part,c,reference)
         except RuntimeError as error:
@@ -969,6 +1088,13 @@ def extract(text,c,reference):
             extracted = [review_entry(part,c,reference)]
 
         for item in extracted:
+            if time_warning and (
+                item.get("due") or item.get("reminder")
+            ):
+                item["uncertainty"] = (
+                    item.get("uncertainty", "") + " " + time_warning
+                ).strip()
+
             if (
                 item.get("kind") == "deadline"
                 and item.get("due")
@@ -1137,6 +1263,69 @@ def display(c):
         return display_fallback(c)
 
     ui["run"](c, sys.modules[__name__])
+
+
+
+def editor_time(value, c):
+    value = value.strip() if value else ""
+
+    if not value:
+        return None
+
+    try:
+        date = dt.datetime.strptime(value, "%Y-%m-%d %H:%M")
+    except ValueError:
+        raise ValueError("Use YYYY-MM-DD HH:MM for dates.")
+
+    return stamp(date.replace(tzinfo=timezone(c)))
+
+
+def edit_item(item_id, title, kind, due, reminder, c):
+    from contextlib import closing
+
+    title = title.strip()
+
+    if not title:
+        raise ValueError("Title cannot be empty.")
+
+    if kind not in ("task", "deadline", "event", "note"):
+        raise ValueError("Invalid item type.")
+
+    due = editor_time(due, c)
+    reminder = editor_time(reminder, c)
+
+    if kind == "note" and (due or reminder):
+        raise ValueError("Notes cannot have scheduled dates.")
+
+    if due and reminder and reminder > due:
+        raise ValueError("Reminder cannot be after the due date.")
+
+    with closing(connect()) as db, db:
+        cur = db.execute(
+            """UPDATE items
+               SET title=?, kind=?, due=?,
+                   notified=CASE
+                     WHEN reminder IS NOT ? THEN 0
+                     ELSE notified END,
+                   reminder=?, uncertainty=''
+               WHERE id=?""",
+            (title, kind, due, reminder, reminder, item_id)
+        )
+
+        if not cur.rowcount:
+            raise RuntimeError("Item not found.")
+
+
+def delete_item(item_id):
+    from contextlib import closing
+
+    with closing(connect()) as db, db:
+        cur = db.execute(
+            "DELETE FROM items WHERE id=?", (item_id,)
+        )
+
+        if not cur.rowcount:
+            raise RuntimeError("Item not found.")
 
 
 def complete(i):

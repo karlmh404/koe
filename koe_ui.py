@@ -1,4 +1,5 @@
 import datetime as dt
+import sqlite3
 
 import gi
 gi.require_version("Gtk", "4.0")
@@ -67,7 +68,8 @@ def run(c, core):
             "Agenda",
             "Selected day",
             "Notes",
-            "Completed"
+            "Completed",
+            "Needs review"
         ])
         right.append(view)
 
@@ -112,6 +114,190 @@ def run(c, core):
                 )
             refresh()
 
+
+        def edit(row):
+            dialog = Gtk.Dialog(
+                title="Edit item",
+                transient_for=window,
+                modal=True
+            )
+
+            dialog.set_default_size(420, -1)
+
+            delete = dialog.add_button(
+                "Delete", Gtk.ResponseType.REJECT
+            )
+            delete.add_css_class("destructive-action")
+
+            dialog.add_button(
+                "Cancel", Gtk.ResponseType.CANCEL
+            )
+
+            save = dialog.add_button(
+                "Save", Gtk.ResponseType.OK
+            )
+            save.add_css_class("suggested-action")
+
+            body = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=12
+            )
+
+            for side in ("top", "bottom", "start", "end"):
+                getattr(body, "set_margin_" + side)(18)
+
+            dialog.get_content_area().append(body)
+
+            def field(label, value, placeholder=""):
+                box = Gtk.Box(
+                    orientation=Gtk.Orientation.VERTICAL,
+                    spacing=5
+                )
+
+                box.append(Gtk.Label(label=label, xalign=0))
+
+                control = Gtk.Entry()
+                control.set_text(value or "")
+                control.set_placeholder_text(placeholder)
+                control.set_hexpand(True)
+                box.append(control)
+                body.append(box)
+
+                return control
+
+            def format_time(value):
+                if not value:
+                    return ""
+
+                return dt.datetime.fromisoformat(value).astimezone(
+                    core.timezone(c)
+                ).strftime("%Y-%m-%d %H:%M")
+
+            title = field("Title", row["title"])
+
+            body.append(Gtk.Label(label="Type", xalign=0))
+
+            kinds = ["task", "deadline", "event", "note"]
+
+            item_kind = Gtk.DropDown.new_from_strings([
+                "Task", "Deadline", "Event", "Note"
+            ])
+
+            item_kind.set_selected(kinds.index(row["kind"]))
+            body.append(item_kind)
+
+            due = field(
+                "Due date", format_time(row["due"]),
+                "YYYY-MM-DD HH:MM"
+            )
+
+            reminder = field(
+                "Reminder", format_time(row["reminder"]),
+                "YYYY-MM-DD HH:MM"
+            )
+
+            def type_changed(*args):
+                enabled = item_kind.get_selected() != 3
+                due.set_sensitive(enabled)
+                reminder.set_sensitive(enabled)
+
+            item_kind.connect("notify::selected", type_changed)
+            type_changed()
+
+            if row["uncertainty"]:
+                warning = Gtk.Label(
+                    label=row["uncertainty"],
+                    wrap=True, xalign=0
+                )
+                warning.add_css_class("dim-label")
+                body.append(warning)
+
+            original = Gtk.Expander(label="Original transcript")
+
+            transcript = Gtk.Label(
+                label=row["original"],
+                selectable=True,
+                wrap=True,
+                xalign=0
+            )
+            transcript.set_max_width_chars(42)
+            original.set_child(transcript)
+            body.append(original)
+
+            error = Gtk.Label(wrap=True, xalign=0)
+            error.add_css_class("error")
+            error.set_visible(False)
+            body.append(error)
+
+            def confirm_delete():
+                confirm = Gtk.MessageDialog(
+                    transient_for=dialog,
+                    modal=True,
+                    text="Delete this item?",
+                    secondary_text="This cannot be undone."
+                )
+
+                confirm.add_button(
+                    "Cancel", Gtk.ResponseType.CANCEL
+                )
+
+                remove = confirm.add_button(
+                    "Delete", Gtk.ResponseType.OK
+                )
+                remove.add_css_class("destructive-action")
+
+                def deleted(_, response):
+                    confirm.destroy()
+
+                    if response == Gtk.ResponseType.OK:
+                        try:
+                            core.delete_item(row["id"])
+                        except (RuntimeError, sqlite3.Error) as e:
+                            error.set_label(str(e))
+                            error.set_visible(True)
+                            return
+
+                        dialog.destroy()
+                        refresh()
+
+                confirm.connect("response", deleted)
+                confirm.present()
+
+            def response(_, answer):
+                if answer == Gtk.ResponseType.REJECT:
+                    confirm_delete()
+                    return
+
+                if answer != Gtk.ResponseType.OK:
+                    dialog.destroy()
+                    return
+
+                selected = kinds[item_kind.get_selected()]
+                note = selected == "note"
+
+                try:
+                    core.edit_item(
+                        row["id"],
+                        title.get_text(),
+                        selected,
+                        "" if note else due.get_text(),
+                        "" if note else reminder.get_text(),
+                        c
+                    )
+                except (
+                    ValueError, RuntimeError, sqlite3.Error
+                ) as e:
+                    error.set_label(str(e))
+                    error.set_visible(True)
+                    return
+
+                dialog.destroy()
+                refresh()
+
+            dialog.connect("response", response)
+            dialog.set_default_response(Gtk.ResponseType.OK)
+            dialog.present()
+
         def refresh(*args):
             while listing.get_first_child():
                 listing.remove(listing.get_first_child())
@@ -146,7 +332,10 @@ def run(c, core):
                     if row["status"] != "open":
                         continue
 
-                    if mode == 2:
+                    if mode == 4:
+                        if not row["uncertainty"]:
+                            continue
+                    elif mode == 2:
                         if row["kind"] != "note":
                             continue
                     elif row["kind"] == "note":
@@ -212,6 +401,17 @@ def run(c, core):
                             wrap=True
                         )
                         labels.append(original)
+
+
+                edit_button = Gtk.Button.new_from_icon_name(
+                    "document-edit-symbolic"
+                )
+                edit_button.set_tooltip_text("Edit item")
+                edit_button.set_valign(Gtk.Align.CENTER)
+                edit_button.connect(
+                    "clicked", lambda _, r=row: edit(r)
+                )
+                item.append(edit_button)
 
                 done = row["status"] == "done"
 
